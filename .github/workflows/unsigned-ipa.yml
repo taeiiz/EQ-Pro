@@ -1,0 +1,171 @@
+name: EQApp 3.1 Unsigned IPA Build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: eqapp-3-1-unsigned-ipa
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    name: Build EQApp v3.1 unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and install XcodeGen
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          xcode-select -p
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Extract EQApp source archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/EQApp-iOS-complete.zip"
+          test -s "$ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/eqapp-source"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/eqapp-source"
+          SPEC="$(find "$RUNNER_TEMP/eqapp-source" -type f -name project.yml -print -quit)"
+          test -n "$SPEC" || { echo "::error::project.yml not found in source archive"; exit 1; }
+          PROJECT_DIR="$(dirname "$SPEC")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "EQApp source: $PROJECT_DIR"
+
+      - name: Apply release patches in strict order
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v22.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v23.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v24.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v25.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v26.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_share_extension.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_xcode_compat.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v28.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v29.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v30.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v31.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v32.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v33.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v34.py"
+          # Re-run the final patches to verify idempotency.
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v32.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v33.py"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_v34.py"
+          grep -q 'CFBundleShortVersionString: "3.1"' project.yml
+          grep -q 'CFBundleVersion: "31"' project.yml
+          grep -q 'teardownProbe(clearCapture: false)' Audio/Measurement/MeasurementEngine.swift
+          grep -q 'defer { captureBuffers.removeAll(keepingCapacity: true) }' Audio/Measurement/MeasurementEngine.swift
+          test -s Audio/AdvancedDSPToolkit.swift
+          test -s Audio/AdvancedDSPAnalysis.swift
+          test -s Tests/AdvancedDSPToolkitTests.swift
+          test -s Tests/AdvancedDSPAnalysisTests.swift
+          test -s Tests/StereoGraphicEQPresetTests.swift
+          test -s Tests/ChannelMatrixTests.swift
+          test -s ShareExtension/Info.plist
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          xcodegen generate
+          test -d EQApp.xcodeproj
+          xcodebuild -list -project EQApp.xcodeproj
+
+      - name: Run all iOS Simulator unit tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          DEVICE_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); ds=[x for group in d["devices"].values() for x in group if x["isAvailable"] and x["name"].startswith("iPhone")]; print(ds[0]["udid"] if ds else "")')"
+          test -n "$DEVICE_ID" || { echo "::error::No available iPhone Simulator"; exit 1; }
+          set -o pipefail
+          xcodebuild test \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-Tests" \
+            -resultBundlePath "$RUNNER_TEMP/EQApp-3.1-Tests.xcresult" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' 2>&1 | tee "$RUNNER_TEMP/eqapp-3.1-xctest.log"
+
+      - name: Build iOS device app without signing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          set -o pipefail
+          xcodebuild \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-Unsigned" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$RUNNER_TEMP/eqapp-3.1-xcodebuild.log"
+          APP_PATH="$RUNNER_TEMP/DerivedData-Unsigned/Build/Products/Release-iphoneos/EQApp.app"
+          test -d "$APP_PATH" || { echo "::error::EQApp.app was not produced"; exit 1; }
+          test -s "$APP_PATH/Info.plist"
+          APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          test -x "$APP_PATH/$APP_EXECUTABLE"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Package and verify unsigned IPA
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          OUT="$GITHUB_WORKSPACE/output"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/Payload"
+          ditto "$APP_PATH" "$OUT/Payload/EQApp.app"
+          (cd "$OUT" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/EQApp-v3.1-unsigned.ipa" Payload)
+          IPA="$GITHUB_WORKSPACE/EQApp-v3.1-unsigned.ipa"
+          test -s "$IPA"
+          unzip -tq "$IPA"
+          unzip -p "$IPA" Payload/EQApp.app/Info.plist > "$RUNNER_TEMP/IPA-App-Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          test "$BUNDLE_ID" = "com.eqapp.player.taeiiz"
+          test "$VERSION" = "3.1"
+          test "$BUILD" = "31"
+          unzip -p "$IPA" Payload/EQApp.app/PlugIns/EQAppShareExtension.appex/Info.plist > "$RUNNER_TEMP/IPA-Extension-Info.plist"
+          EXT_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          EXT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          EXT_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          test "$EXT_ID" = "com.eqapp.player.taeiiz.ShareExtension"
+          test "$EXT_VERSION" = "3.1"
+          test "$EXT_BUILD" = "31"
+          unzip -Z1 "$IPA" | grep -q '^Payload/EQApp.app/Info.plist$'
+          echo "Verified: $BUNDLE_ID $VERSION ($BUILD); extension $EXT_ID $EXT_VERSION ($EXT_BUILD)"
+
+      - name: Upload IPA and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: EQApp-v3.1-Unsigned-IPA
+          path: |
+            EQApp-v3.1-unsigned.ipa
+            ${{ runner.temp }}/eqapp-3.1-xcodebuild.log
+            ${{ runner.temp }}/eqapp-3.1-xctest.log
+            ${{ runner.temp }}/EQApp-3.1-Tests.xcresult
+          if-no-files-found: error
+          retention-days: 14

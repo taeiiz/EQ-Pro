@@ -1,0 +1,306 @@
+workflows:
+  eqapp-unsigned-ipa:
+    name: EQApp - Unsigned IPA v2.8
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: 'feature/eqapp-ui-dsp-redesign'
+          include: true
+          source: true
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare source archive
+        script: |
+          set -euo pipefail
+          ARCHIVE="$CM_BUILD_DIR/EQApp-iOS-complete.zip"
+          test -s "$ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          SOURCE_ROOT="$CM_BUILD_DIR/.eqapp-unsigned-source"
+          rm -rf "$SOURCE_ROOT"
+          mkdir -p "$SOURCE_ROOT"
+          unzip -q "$ARCHIVE" -d "$SOURCE_ROOT"
+          SPEC="$(find "$SOURCE_ROOT" -type f -name project.yml -print -quit)"
+          test -n "$SPEC" || { echo "project.yml not found in source archive"; exit 1; }
+          PROJECT_DIR="$(dirname "$SPEC")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$CM_ENV"
+          echo "Prepared source at $PROJECT_DIR"
+
+      - name: Apply all EQApp source patches
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 "$CM_BUILD_DIR/scripts/patch_v22.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v23.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v24.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v25.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v26.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_share_extension.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_xcode_compat.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v28.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v29.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v30.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v31.py"
+          grep -q 'teardownProbe(clearCapture: false)' Audio/Measurement/MeasurementEngine.swift
+          grep -q 'defer { captureBuffers.removeAll(keepingCapacity: true) }' Audio/Measurement/MeasurementEngine.swift
+          grep -q 'CFBundleShortVersionString: "2.8"' project.yml
+          grep -q 'CFBundleVersion: "28"' project.yml
+          test -s Tests/StereoGraphicEQPresetTests.swift
+          test -s Tests/ChannelMatrixTests.swift
+
+      - name: Install XcodeGen and generate Xcode project
+        script: |
+          set -euo pipefail
+          brew install xcodegen
+          cd "$PROJECT_DIR"
+          xcodegen generate
+          test -d EQApp.xcodeproj
+
+      - name: Build iOS device app without code signing
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          xcodebuild \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData-Unsigned" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+          APP_PATH="$CM_BUILD_DIR/DerivedData-Unsigned/Build/Products/Release-iphoneos/EQApp.app"
+          test -d "$APP_PATH" || { echo "Release iOS app bundle was not produced"; exit 1; }
+          test -s "$APP_PATH/Info.plist"
+          APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          test -n "$APP_EXECUTABLE"
+          test -x "$APP_PATH/$APP_EXECUTABLE"
+          echo "APP_PATH=$APP_PATH" >> "$CM_ENV"
+          echo "APP_EXECUTABLE=$APP_EXECUTABLE" >> "$CM_ENV"
+
+      - name: Package and validate unsigned IPA
+        script: |
+          set -euo pipefail
+          PAYLOAD="$CM_BUILD_DIR/UnsignedPayload/Payload"
+          rm -rf "$CM_BUILD_DIR/UnsignedPayload" "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa"
+          mkdir -p "$PAYLOAD"
+          ditto "$APP_PATH" "$PAYLOAD/EQApp.app"
+          (cd "$CM_BUILD_DIR/UnsignedPayload" && /usr/bin/zip -qry "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa" Payload)
+          test -s "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa"
+          unzip -tq "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa"
+          ENTRY="$(unzip -Z1 "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa" | grep -m1 '^Payload/EQApp.app/Info.plist$')"
+          test "$ENTRY" = "Payload/EQApp.app/Info.plist"
+          unzip -p "$CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa" Payload/EQApp.app/Info.plist > "$CM_BUILD_DIR/IPA-Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CM_BUILD_DIR/IPA-Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CM_BUILD_DIR/IPA-Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$CM_BUILD_DIR/IPA-Info.plist"
+          EXT_PATH="$(find "$PAYLOAD/EQApp.app/PlugIns" -maxdepth 1 -type d -name '*.appex' -print -quit)"
+          test -n "$EXT_PATH"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT_PATH/Info.plist")" = "com.eqapp.player.taeiiz.ShareExtension"
+          EXT_PATH="$(find "$PAYLOAD/EQApp.app/PlugIns" -maxdepth 1 -type d -name '*.appex' -print -quit)"
+          test -n "$EXT_PATH" || { echo "Share Extension missing from app bundle"; exit 1; }
+          EXT_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT_PATH/Info.plist")"
+          test "$EXT_BUNDLE_ID" = "com.eqapp.player.taeiiz.ShareExtension"
+          echo "Unsigned IPA package validated: $CM_BUILD_DIR/EQApp-Unsigned-v2.8.ipa"
+
+    artifacts:
+      - EQApp-Unsigned-v2.8.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - $CM_BUILD_DIR/DerivedData-Unsigned/Build/Products/Release-iphoneos/EQApp.app
+  eqapp-ui-redesign-unsigned-ipa:
+    name: EQApp 3.2 UI Redesign - Unsigned IPA
+    max_build_duration: 180
+    instance_type: mac_mini_m2
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: 'feature/eqapp-next-3-2'
+          include: true
+          source: true
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare EQApp source archive
+        script: |
+          set -euo pipefail
+          ARCHIVE="$CM_BUILD_DIR/EQApp-iOS-complete.zip"
+          test -s "$ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          SOURCE_ROOT="$CM_BUILD_DIR/.eqapp-3.2-source"
+          rm -rf "$SOURCE_ROOT"
+          mkdir -p "$SOURCE_ROOT"
+          unzip -q "$ARCHIVE" -d "$SOURCE_ROOT"
+          SPEC="$(find "$SOURCE_ROOT" -type f -name project.yml -print -quit)"
+          test -n "$SPEC" || { echo "project.yml not found"; exit 1; }
+          PROJECT_DIR="$(dirname "$SPEC")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$CM_ENV"
+          echo "Prepared source at $PROJECT_DIR"
+
+      - name: Apply EQApp 3.2 and UI redesign patches
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 "$CM_BUILD_DIR/scripts/patch_v22.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v23.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v24.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v25.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v26.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_share_extension.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_xcode_compat.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v28.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v29.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v30.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v31.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v32.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v33.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v34.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v35.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v32.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v33.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v34.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v36.py"
+          grep -q 'CFBundleShortVersionString: "3.2"' project.yml
+          grep -q 'CFBundleVersion: "32"' project.yml
+          grep -q 'teardownProbe(clearCapture: false)' Audio/Measurement/MeasurementEngine.swift
+          grep -q 'defer { captureBuffers.removeAll(keepingCapacity: true) }' Audio/Measurement/MeasurementEngine.swift
+          test -s Audio/AdvancedDSPToolkit.swift
+          test -s Audio/AdvancedDSPAnalysis.swift
+          test -s Tests/AdvancedDSPToolkitTests.swift
+          test -s Tests/AdvancedDSPAnalysisTests.swift
+          test -s UI/EQ/ParametricEQView.swift
+          test -s UI/Common/DSPConsoleView.swift
+          test -s ShareExtension/Info.plist
+
+      - name: Generate Xcode project
+        script: |
+          set -euo pipefail
+          brew install xcodegen
+          cd "$PROJECT_DIR"
+          xcodegen generate
+          test -d EQApp.xcodeproj
+          xcodebuild -list -project EQApp.xcodeproj
+
+      - name: Build iOS device app without code signing
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          set -o pipefail
+          xcodebuild \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData-Unsigned-3.2" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$CM_BUILD_DIR/eqapp-3.2-xcodebuild.log"
+          APP_PATH="$CM_BUILD_DIR/DerivedData-Unsigned-3.2/Build/Products/Release-iphoneos/EQApp.app"
+          test -d "$APP_PATH" || { echo "EQApp.app was not produced"; exit 1; }
+          test -s "$APP_PATH/Info.plist"
+          APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          test -n "$APP_EXECUTABLE"
+          test -x "$APP_PATH/$APP_EXECUTABLE"
+          echo "APP_PATH=$APP_PATH" >> "$CM_ENV"
+
+      - name: Package and verify unsigned IPA
+        script: |
+          set -euo pipefail
+          OUT="$CM_BUILD_DIR/eqapp-3.2-output"
+          rm -rf "$OUT" "$CM_BUILD_DIR/EQApp-v3.2-unsigned.ipa"
+          mkdir -p "$OUT/Payload"
+          ditto "$APP_PATH" "$OUT/Payload/EQApp.app"
+          (cd "$OUT" && /usr/bin/zip -qry "$CM_BUILD_DIR/EQApp-v3.2-unsigned.ipa" Payload)
+          IPA="$CM_BUILD_DIR/EQApp-v3.2-unsigned.ipa"
+          test -s "$IPA"
+          unzip -tq "$IPA"
+          unzip -p "$IPA" Payload/EQApp.app/Info.plist > "$CM_BUILD_DIR/IPA-App-Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CM_BUILD_DIR/IPA-App-Info.plist")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CM_BUILD_DIR/IPA-App-Info.plist")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$CM_BUILD_DIR/IPA-App-Info.plist")"
+          test "$BUNDLE_ID" = "com.eqapp.player.taeiiz"
+          test "$VERSION" = "3.2"
+          test "$BUILD" = "32"
+          EXT_PATH="$(find "$OUT/Payload/EQApp.app/PlugIns" -maxdepth 1 -type d -name '*.appex' -print -quit)"
+          test -n "$EXT_PATH" || { echo "Share Extension missing"; exit 1; }
+          EXT_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT_PATH/Info.plist")"
+          test "$EXT_ID" = "com.eqapp.player.taeiiz.ShareExtension"
+          echo "Verified unsigned IPA: $BUNDLE_ID $VERSION ($BUILD); extension $EXT_ID"
+
+    artifacts:
+      - $CM_BUILD_DIR/EQApp-v3.2-unsigned.ipa
+      - $CM_BUILD_DIR/eqapp-3.2-xcodebuild.log
+      - $CM_BUILD_DIR/DerivedData-Unsigned-3.2/Build/Products/Release-iphoneos/EQApp.app
+  eqapp-simulator-tests:
+    name: EQApp - iOS Simulator Tests (No Signing)
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare source archive
+        script: |
+          set -euo pipefail
+          ARCHIVE="$CM_BUILD_DIR/EQApp-iOS-complete.zip"
+          test -s "$ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          SOURCE_ROOT="$CM_BUILD_DIR/.eqapp-test-source"
+          rm -rf "$SOURCE_ROOT"
+          mkdir -p "$SOURCE_ROOT"
+          unzip -q "$ARCHIVE" -d "$SOURCE_ROOT"
+          SPEC="$(find "$SOURCE_ROOT" -type f -name project.yml -print -quit)"
+          test -n "$SPEC" || { echo "project.yml not found in source archive"; exit 1; }
+          PROJECT_DIR="$(dirname "$SPEC")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$CM_ENV"
+
+      - name: Apply all EQApp source patches
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 "$CM_BUILD_DIR/scripts/patch_v22.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v23.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v24.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v25.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v26.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_share_extension.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_xcode_compat.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v28.py"
+          python3 "$CM_BUILD_DIR/scripts/patch_v29.py"
+          grep -q 'CFBundleShortVersionString: "2.8"' project.yml
+          grep -q 'CFBundleVersion: "28"' project.yml
+          test -s Tests/StereoGraphicEQPresetTests.swift
+          test -s Tests/ChannelMatrixTests.swift
+
+      - name: Install XcodeGen and generate project
+        script: |
+          set -euo pipefail
+          brew install xcodegen
+          cd "$PROJECT_DIR"
+          xcodegen generate
+
+      - name: Build and run iOS Simulator tests
+        script: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          DEVICE_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); ds=[x for group in d["devices"].values() for x in group if x["isAvailable"] and x["name"].startswith("iPhone")]; print(ds[0]["udid"] if ds else "")')"
+          test -n "$DEVICE_ID" || { echo "No available iPhone simulator"; exit 1; }
+          xcodebuild test \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+            -resultBundlePath "$CM_BUILD_DIR/EQAppTests.xcresult" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+
+    artifacts:
+      - /tmp/xcodebuild_logs/*.log
+      - $CM_BUILD_DIR/EQAppTests.xcresult
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.app

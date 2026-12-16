@@ -1,0 +1,154 @@
+name: EQApp Source Validation (No IPA)
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+    paths:
+      - "EQApp-iOS-complete.zip"
+      - "codemagic.yaml"
+      - "scripts/patch_v22.py"
+      - "scripts/patch_v23.py"
+      - "scripts/patch_v24.py"
+      - "scripts/patch_v25.py"
+      - "scripts/patch_v26.py"
+      - "scripts/patch_share_extension.py"
+      - "scripts/patch_xcode_compat.py"
+      - "scripts/patch_v28.py"
+      - "scripts/patch_v29.py"
+      - "scripts/patch_v30.py"
+      - "scripts/patch_v31.py"
+      - "scripts/patch_v33.py"
+      - "scripts/patch_v34.py"
+      - "scripts/patch_v35.py"
+      - "scripts/patch_v32.py"
+      - "modules/v3/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-source:
+    name: Validate packaged source and Swift syntax
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate Python patch scripts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m py_compile \
+            scripts/patch_v22.py \
+            scripts/patch_v23.py \
+            scripts/patch_v24.py \
+            scripts/patch_v25.py \
+            scripts/patch_v26.py \
+            scripts/patch_share_extension.py \
+            scripts/patch_xcode_compat.py \
+            scripts/patch_v28.py \
+            scripts/patch_v29.py \
+            scripts/patch_v30.py \
+            scripts/patch_v31.py \
+            scripts/patch_v33.py \
+            scripts/patch_v34.py \
+            scripts/patch_v35.py \
+            scripts/patch_v32.py
+
+      - name: Validate Codemagic YAML syntax
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ruby -e 'require "yaml"; Dir.glob(".github/workflows/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "#{f} syntax is valid." }; YAML.load_file("codemagic.yaml"); puts "codemagic.yaml syntax is valid."'
+      - name: Verify and extract source archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/EQApp-iOS-complete.zip"
+          test -s "$ARCHIVE"
+          unzip -tq "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/eqapp-source"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/eqapp-source"
+          SPEC="$(find "$RUNNER_TEMP/eqapp-source" -type f -name project.yml -print -quit)"
+          if [[ -z "$SPEC" ]]; then
+            echo "::error::project.yml was not found in EQApp-iOS-complete.zip"
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SPEC")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Source project located at: $PROJECT_DIR"
+
+      - name: Apply all source patches in order
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          python "$GITHUB_WORKSPACE/scripts/patch_v22.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v23.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v24.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v25.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v26.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_share_extension.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_xcode_compat.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v28.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v29.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v30.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v31.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v32.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v33.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v34.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v35.py"
+          python "$GITHUB_WORKSPACE/scripts/patch_v32.py"  # idempotency check
+          python "$GITHUB_WORKSPACE/scripts/patch_v33.py"  # idempotency check
+          python "$GITHUB_WORKSPACE/scripts/patch_v34.py"  # idempotency check
+          python "$GITHUB_WORKSPACE/scripts/patch_v35.py"  # idempotency check
+
+      - name: Verify expected v3.1 outputs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          grep -q 'CFBundleShortVersionString: "3.1"' project.yml
+          grep -q 'CFBundleVersion: "31"' project.yml
+          test -s Audio/AdvancedDSPToolkit.swift
+          test -s Tests/AdvancedDSPToolkitTests.swift
+          test -s Audio/AdvancedDSPAnalysis.swift
+          test -s Tests/AdvancedDSPAnalysisTests.swift
+          test -s ShareExtension/Info.plist
+          grep -q "±1 semitone" UI/EQ/ParametricEQView.swift
+          grep -q "STEREO SPACE" UI/Common/DSPConsoleView.swift
+          test -s Tests/StereoGraphicEQPresetTests.swift
+          test -s Tests/ChannelMatrixTests.swift
+          test "$(grep -cE '^- \[ \] \*\*[0-9]{3}\.' "$GITHUB_WORKSPACE/docs/AUDIO_SUITE_220_ROADMAP_TH.md")" -eq 220
+          echo "v3.1 app/extension metadata, advanced DSP toolkit, regression patches and 220-feature roadmap verified."
+
+      - name: Parse every Swift source file
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          count=0
+          while IFS= read -r -d '' file; do
+            swiftc -parse "$file"
+            count=$((count + 1))
+          done < <(find . -type f -name '*.swift' -print0)
+          if (( count == 0 )); then
+            echo "::error::No Swift source files were found after patching."
+            exit 1
+          fi
+          echo "Successfully parsed $count Swift files."
+
+      - name: Confirm this workflow does not build or sign an IPA
+        run: |
+          echo "Source and Swift syntax validation only."
+          echo "No Xcode archive, simulator test, provisioning, IPA packaging, or code signing was run."
