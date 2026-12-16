@@ -23,7 +23,9 @@ jobs:
         run: brew install xcodegen
 
       - name: Extract app source
-        run: unzip -q EQApp-v3.3-source-ready-to-build.zip -d build/source
+        run: |
+          mkdir -p build/source
+          unzip -q EQApp-v3.3-source-ready-to-build.zip -d build/source
 
       - name: Generate Xcode project
         working-directory: build/source
