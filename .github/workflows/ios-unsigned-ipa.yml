@@ -1,0 +1,59 @@
+name: EQApp Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source archive
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Extract app source
+        run: unzip -q EQApp-v3.3-source-ready-to-build.zip -d build/source
+
+      - name: Generate Xcode project
+        working-directory: build/source
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned device app
+        working-directory: build/source
+        run: |
+          xcodebuild \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$GITHUB_WORKSPACE/build/EQApp.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/unsigned/Payload
+          cp -R build/EQApp.xcarchive/Products/Applications/EQApp.app build/unsigned/Payload/
+          cd build/unsigned
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload EQApp-unsigned.ipa
+          unzip -t EQApp-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: EQApp-Unsigned-IPA
+          path: build/unsigned/EQApp-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
