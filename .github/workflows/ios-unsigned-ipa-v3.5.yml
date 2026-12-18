@@ -53,6 +53,7 @@ jobs:
             patch_v38 patch_v38 patch_v39 patch_v39; do
             python3 "$SCRIPTS/$patch.py"
           done
+          python3 "$GITHUB_WORKSPACE/scripts/fix_v35_console_style.py"
           grep -q 'CFBundleShortVersionString: "3.5"' project.yml
           grep -q 'CFBundleVersion: "35"' project.yml
           grep -q 'teardownProbe(clearCapture: false)' Audio/Measurement/MeasurementEngine.swift
