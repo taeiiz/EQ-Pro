@@ -1,0 +1,145 @@
+name: EQApp 3.6 Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout v3.6 archive and build scripts
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Extract v3.6 source package
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/EQAppT-feature-eqapp-next-3-6.zip"
+          test -s "$PACKAGE"
+          unzip -tq "$PACKAGE"
+          mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/source"
+          unzip -q "$PACKAGE" -d "$RUNNER_TEMP/package"
+          PACKAGE_ROOT="$RUNNER_TEMP/package/EQAppT-feature-eqapp-next-3-6"
+          unzip -tq "$PACKAGE_ROOT/EQApp-iOS-complete.zip"
+          unzip -q "$PACKAGE_ROOT/EQApp-iOS-complete.zip" -d "$RUNNER_TEMP/source"
+          SPEC="$(find "$RUNNER_TEMP/source" -type f -name project.yml -print -quit)"
+          test -n "$SPEC"
+          echo "PACKAGE_ROOT=$PACKAGE_ROOT" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$(dirname "$SPEC")" >> "$GITHUB_ENV"
+
+      - name: Apply v3.6 release patches
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          SCRIPTS="$PACKAGE_ROOT/scripts"
+          for patch in patch_v22 patch_v23 patch_v24 patch_v25 patch_v26 \
+            patch_share_extension patch_xcode_compat patch_v28 patch_v29 \
+            patch_v30 patch_v31 patch_v32 patch_v33 patch_v34 patch_v35; do
+            python3 "$SCRIPTS/$patch.py"
+          done
+          for patch in patch_v32 patch_v33 patch_v34 patch_v36 patch_v37 patch_v37 \
+            patch_v38 patch_v38 patch_v39 patch_v39 patch_v40 patch_v40; do
+            python3 "$SCRIPTS/$patch.py"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/fix_v35_console_style.py"
+          grep -q 'CFBundleShortVersionString: "3.6"' project.yml
+          grep -q 'CFBundleVersion: "36"' project.yml
+          grep -q 'teardownProbe(clearCapture: false)' Audio/Measurement/MeasurementEngine.swift
+          grep -q 'defer { captureBuffers.removeAll(keepingCapacity: true) }' Audio/Measurement/MeasurementEngine.swift
+          test -s Audio/AdvancedDSPToolkit.swift
+          test -s Audio/AdvancedDSPAnalysis.swift
+          test -s Tests/AdvancedDSPToolkitTests.swift
+          test -s UI/Console/ProConsoleView.swift
+          test -s UI/Console/ConsoleSupport.swift
+          test -s UI/Console/ConsoleProSections.swift
+          test -s Sources/OpenverseSource.swift
+          test -s Audio/DSP/ProExtrasCore.swift
+          test -s Audio/DSP/ProExtrasSelfTest.swift
+          test -s Audio/Nodes/ProExtrasNode.swift
+          test -s Models/ProExtrasSettings.swift
+          test -s Tests/ProExtrasTests.swift
+          grep -q 'proExtras.effectUnit, channelMatrix.effectUnit' Audio/AudioEngineManager.swift
+          test -s Tests/ConsoleRecipeTests.swift
+          test -s Tests/ConsoleSupportTests.swift
+          test -s Tests/ConsoleProTests.swift
+          grep -q NSCameraUsageDescription project.yml
+          test -s Tests/AdvancedDSPAnalysisTests.swift
+          test -s Tests/StereoGraphicEQPresetTests.swift
+          test -s Tests/ChannelMatrixTests.swift
+          test -s ShareExtension/Info.plist
+
+      - name: Generate Xcode project
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          xcodegen generate
+          test -d EQApp.xcodeproj
+          xcodebuild -list -project EQApp.xcodeproj
+
+      - name: Build unsigned iOS app
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          set -o pipefail
+          xcodebuild \
+            -project EQApp.xcodeproj \
+            -scheme EQApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-Unsigned" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$RUNNER_TEMP/eqapp-3.6-xcodebuild.log"
+          APP_PATH="$RUNNER_TEMP/DerivedData-Unsigned/Build/Products/Release-iphoneos/EQApp.app"
+          test -d "$APP_PATH"
+          test -s "$APP_PATH/Info.plist"
+          APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          test -x "$APP_PATH/$APP_EXECUTABLE"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Package and verify unsigned IPA
+        run: |
+          set -Eeuo pipefail
+          OUT="$GITHUB_WORKSPACE/output"
+          mkdir -p "$OUT/Payload"
+          ditto "$APP_PATH" "$OUT/Payload/EQApp.app"
+          (cd "$OUT" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/EQApp-v3.6-unsigned.ipa" Payload)
+          IPA="$GITHUB_WORKSPACE/EQApp-v3.6-unsigned.ipa"
+          test -s "$IPA"
+          unzip -tq "$IPA"
+          unzip -p "$IPA" Payload/EQApp.app/Info.plist > "$RUNNER_TEMP/IPA-App-Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/IPA-App-Info.plist")"
+          test "$BUNDLE_ID" = "com.eqapp.player.taeiiz"
+          test "$VERSION" = "3.6"
+          test "$BUILD" = "36"
+          EXT_PATH="$(find "$OUT/Payload/EQApp.app/PlugIns" -maxdepth 1 -type d -name "*.appex" -print -quit)"
+          test -n "$EXT_PATH"
+          unzip -p "$IPA" "Payload/EQApp.app/PlugIns/$(basename "$EXT_PATH")/Info.plist" > "$RUNNER_TEMP/IPA-Extension-Info.plist"
+          EXT_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          EXT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          EXT_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/IPA-Extension-Info.plist")"
+          test "$EXT_ID" = "com.eqapp.player.taeiiz.ShareExtension"
+          test "$EXT_VERSION" = "3.6"
+          test "$EXT_BUILD" = "36"
+          unzip -Z1 "$IPA" | grep -q '^Payload/EQApp.app/Info.plist$'
+          echo "Verified: $BUNDLE_ID $VERSION ($BUILD); extension $EXT_ID $EXT_VERSION ($EXT_BUILD)"
+
+      - name: Upload IPA and build log
+        uses: actions/upload-artifact@v4
+        with:
+          name: EQApp-v3.6-Unsigned-IPA
+          path: |
+            EQApp-v3.6-unsigned.ipa
+            ${{ runner.temp }}/eqapp-3.6-xcodebuild.log
+          if-no-files-found: error
+          retention-days: 14
